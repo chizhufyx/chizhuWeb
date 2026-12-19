@@ -8,6 +8,7 @@
     <title>Chizhu的生存服务器 · 我的世界生存服务器 | 多版本生存社区</title>
     <meta name="description" content="Chizhu Minecraft 生存服务器，支持 1.8-1.21 多版本进入，24/7 稳定运行，完善领地与经济系统，活跃玩家社区。">
     <link rel="icon" href="https://www.wdsjfwq.com/servers-icon/1578.png" type="image/png">
+    <link rel="preconnect" href="https://api.mcstatus.io" crossorigin>
     <link rel="preload" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0/css/all.min.css" as="style" onload="this.onload=null;this.rel='stylesheet'">
     <noscript><link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0/css/all.min.css"></noscript>
     <link rel="stylesheet" href="css/style.css">
@@ -47,19 +48,50 @@
             <h1 class="hero-title">欢迎来到<br><span class="gradient-text">Chizhu Minecraft 服务器</span></h1>
             <p class="hero-subtitle">一个充满冒险的生存世界，体验独特的生存乐趣！</p>
             <div class="status-query-section">
-                <div class="status-query-card">
+                <div class="status-query-head">
                     <h3><i class="fa fa-signal" style="color:var(--primary);"></i> 服务器实时状态</h3>
                     <p>查看当前服务器在线人数与运行状态</p>
-                    <div class="status-frame-wrap">
-                        <iframe id="mc-status-chizhudream-top-26023"
-                                frameborder="0"
-                                width="700"
-                                style="max-width:100%;"
-                                scrolling="no"
-                                src="https://motd.minebbs.com/iframe?ip=s2.52mc.cc&port=26023&stype=auto&dark=true"
-                                loading="lazy"
-                                title="Chizhu 服务器状态">
-                        </iframe>
+                </div>
+                <div class="status-widget" id="serverStatus" data-host="chizhudream.top">
+                    <div class="status-block">
+                        <div class="status-block-head">
+                            <span class="status-host">chizhudream.top</span>
+                            <button class="status-refresh" id="statusRefresh" type="button" aria-label="刷新服务器状态" title="刷新">
+                                <i class="fa fa-rotate-right"></i>
+                            </button>
+                        </div>
+                        <div class="status-block-body">
+                            <div class="status-tags">
+                                <span class="status-pill is-loading" id="statusPill"><span class="status-dot"></span><span id="statusPillText">查询中...</span></span>
+                                <span class="status-pill">Java 版</span>
+                            </div>
+                            <div class="status-main">
+                                <div class="status-icon">
+                                    <img id="statusIcon" src="https://www.wdsjfwq.com/servers-icon/1578.png" alt="服务器图标">
+                                </div>
+                                <div class="status-meta">
+                                    <div class="status-version" id="statusVersion">正在获取服务器信息...</div>
+                                    <div class="status-srv" id="statusSrv">SRV → —</div>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+                    <div class="status-block">
+                        <div class="status-block-head"><span>在线人数</span></div>
+                        <div class="status-block-body">
+                            <div class="status-players">
+                                <span class="status-players-online" id="playersOnline">—</span>
+                                <span class="status-players-max" id="playersMax">/ —</span>
+                            </div>
+                            <div class="status-progress"><div class="status-progress-bar" id="playersBar"></div></div>
+                            <div class="status-player-list" id="playerList"><span class="status-empty">正在查询在线玩家...</span></div>
+                        </div>
+                    </div>
+                    <div class="status-block">
+                        <div class="status-block-head"><span>MOTD</span></div>
+                        <div class="status-block-body">
+                            <div class="status-motd" id="statusMotd">正在加载 MOTD...</div>
+                        </div>
                     </div>
                 </div>
             </div>
@@ -176,5 +208,6 @@
 </footer>
 
 <script src="js/main.js"></script>
+<script src="js/status.js"></script>
 </body>
 </html>
