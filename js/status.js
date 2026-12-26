@@ -3,10 +3,12 @@
     if (!widget) return;
 
     var host = widget.getAttribute('data-host') || 'chizhudream.top';
-    var API_URL = 'https://api.mcstatus.io/v2/status/java/' + encodeURIComponent(host);
+    var address = widget.getAttribute('data-address') || '';
     var FALLBACK_ICON = 'https://www.wdsjfwq.com/servers-icon/1578.png';
     var REFRESH_INTERVAL = 60000;
     var CACHE_KEY = 'chizhu_server_status_v1';
+    var REQUEST_TIMEOUT = 6000;
+    var OFFLINE_RETRY_DELAY = 2000;
 
     var el = {
         pill: document.getElementById('statusPill'),
@@ -25,6 +27,7 @@
     var loading = false;
     var hasRendered = false;
     var lastLoaded = 0;
+    var loadSeq = 0;
 
     // 读取上一次成功查询的缓存
     function readCache() {
@@ -119,6 +122,304 @@
         return tpl.content;
     }
 
+    /* ---------- 各查询数据源适配 ---------- */
+
+    function splitAddress() {
+        var idx = address.lastIndexOf(':');
+        if (idx > 0) {
+            return { host: address.slice(0, idx), port: parseInt(address.slice(idx + 1), 10) || 25565 };
+        }
+        return { host: address || host, port: 25565 };
+    }
+
+    var DIRECT = splitAddress();
+
+    // 数据源 1：mcstatus.io（字段与渲染结构一致，直接使用）
+    function parseMcstatus(data) {
+        if (!data || !data.online) return null;
+        return data;
+    }
+
+    // 数据源 0：MineBBS（国内节点，优先使用）
+    // 返回字段：type / status / resolved / via_srv / motd(聊天JSON) / pureMotd / version / players / icon
+    function parseMinebbs(data) {
+        if (!data || data.status !== 'online') return null;
+
+        var p = data.players || {};
+        var list = [];
+        if (typeof p.sample === 'string' && p.sample) {
+            p.sample.split(',').forEach(function (n) {
+                var name = n.trim();
+                if (name) list.push({ name_clean: name, name_raw: name });
+            });
+        } else if (Object.prototype.toString.call(p.sample) === '[object Array]') {
+            p.sample.forEach(function (item) {
+                var name = typeof item === 'string' ? item : (item && (item.name || item.name_clean)) || '';
+                if (name) list.push({ name_clean: name, name_raw: name });
+            });
+        }
+
+        var html = '';
+        if (data.motd) html = chatToHtml(data.motd);
+        var clean = data.pureMotd || '';
+        if (!html && clean) html = escapeHtml(clean);
+
+        var srv = null;
+        if (data.via_srv && data.resolved) {
+            var idx = data.resolved.lastIndexOf(':');
+            if (idx > 0) {
+                srv = {
+                    host: data.resolved.slice(0, idx),
+                    port: parseInt(data.resolved.slice(idx + 1), 10) || 25565
+                };
+            } else {
+                srv = { host: data.resolved, port: 25565 };
+            }
+        }
+
+        return {
+            online: true,
+            host: data.host || host,
+            port: 25565,
+            icon: data.icon || '',
+            version: { name_clean: data.version || '未知版本' },
+            srv_record: srv,
+            players: {
+                online: typeof p.online === 'number' ? p.online : 0,
+                max: typeof p.max === 'number' ? p.max : 0,
+                list: list
+            },
+            motd: { html: html, clean: clean }
+        };
+    }
+
+    // 数据源 2：mcsrvstat.us
+    function parseMcsrvstat(data) {
+        if (!data || !data.online) return null;
+
+        var icon = data.icon || '';
+        if (icon && icon.indexOf('data:') !== 0) icon = 'data:image/png;base64,' + icon;
+
+        var srv = null;
+        try {
+            var recs = (data.debug && data.debug.dns && data.debug.dns.records) || [];
+            for (var i = 0; i < recs.length; i++) {
+                if (recs[i] && recs[i].type === 'SRV' && recs[i].target) {
+                    srv = { host: recs[i].target, port: recs[i].port };
+                    break;
+                }
+            }
+        } catch (e) {
+            srv = null;
+        }
+
+        var rawList = (data.players && data.players.list) || [];
+        var list = rawList.map(function (item) {
+            if (typeof item === 'string') return { name_clean: item, name_raw: item };
+            return { name_clean: item.name || item.name_clean || '', name_raw: item.name || item.name_raw || '' };
+        });
+
+        var html = '';
+        var clean = '';
+        if (data.motd) {
+            if (Object.prototype.toString.call(data.motd.html) === '[object Array]') html = data.motd.html.join('\n');
+            if (Object.prototype.toString.call(data.motd.clean) === '[object Array]') clean = data.motd.clean.join('\n');
+        }
+
+        return {
+            online: true,
+            host: host,
+            port: data.port || 25565,
+            icon: icon,
+            version: { name_clean: data.version || '未知版本' },
+            srv_record: srv,
+            players: {
+                online: (data.players && data.players.online) || 0,
+                max: (data.players && data.players.max) || 0,
+                list: list
+            },
+            motd: { html: html, clean: clean }
+        };
+    }
+
+    // 数据源 3：mcapi.us（MOTD 为聊天 JSON，需要转成 HTML）
+    var MC_COLORS = {
+        black: '#000000', dark_blue: '#0000AA', dark_green: '#00AA00', dark_aqua: '#00AAAA',
+        dark_red: '#AA0000', dark_purple: '#AA00AA', gold: '#FFAA00', gray: '#AAAAAA',
+        dark_gray: '#555555', blue: '#5555FF', green: '#55FF55', aqua: '#55FFFF',
+        red: '#FF5555', light_purple: '#FF55FF', yellow: '#FFFF55', white: '#FFFFFF'
+    };
+
+    function escapeHtml(text) {
+        return String(text)
+            .replace(/&/g, '&amp;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;');
+    }
+
+    function colorCss(color) {
+        if (!color) return '';
+        if (color.charAt(0) === '#') return color;
+        return MC_COLORS[color] || '';
+    }
+
+    function chatToHtml(node, inherited) {
+        if (node === null || node === undefined) return '';
+        if (typeof node === 'string') return escapeHtml(node);
+        if (Object.prototype.toString.call(node) === '[object Array]') {
+            return node.map(function (n) { return chatToHtml(n, inherited); }).join('');
+        }
+
+        var style = inherited || {};
+        var next = {
+            color: node.color ? colorCss(node.color) : style.color,
+            bold: typeof node.bold === 'boolean' ? node.bold : style.bold,
+            italic: typeof node.italic === 'boolean' ? node.italic : style.italic,
+            underlined: typeof node.underlined === 'boolean' ? node.underlined : style.underlined,
+            strikethrough: typeof node.strikethrough === 'boolean' ? node.strikethrough : style.strikethrough,
+            obfuscated: typeof node.obfuscated === 'boolean' ? node.obfuscated : style.obfuscated
+        };
+
+        var inner = (node.text !== undefined && node.text !== null) ? escapeHtml(node.text) : '';
+        if (node.extra) inner += chatToHtml(node.extra, next);
+
+        var css = [];
+        if (next.color) css.push('color:' + next.color);
+        if (next.bold) css.push('font-weight:bold');
+        if (next.italic) css.push('font-style:italic');
+        var deco = [];
+        if (next.underlined) deco.push('underline');
+        if (next.strikethrough) deco.push('line-through');
+        if (deco.length) css.push('text-decoration:' + deco.join(' '));
+
+        var cls = next.obfuscated ? ' class="minecraft-format-obfuscated"' : '';
+        if (!css.length && !cls) return inner;
+        return '<span' + cls + (css.length ? ' style="' + css.join(';') + '"' : '') + '>' + inner + '</span>';
+    }
+
+    function parseMcapi(data) {
+        if (!data || data.status !== 'success' || !data.online) return null;
+
+        var p = data.players || {};
+        var list = (p.sample || []).map(function (item) {
+            return { name_clean: item.name || '', name_raw: item.name || '' };
+        });
+
+        var html = '';
+        var clean = typeof data.motd === 'string' ? data.motd : '';
+        if (data.motd_json) html = chatToHtml(data.motd_json);
+        else if (clean) html = escapeHtml(clean);
+
+        return {
+            online: true,
+            host: host,
+            port: 25565,
+            icon: data.favicon || '',
+            version: { name_clean: (data.server && data.server.name) || '未知版本' },
+            srv_record: null,
+            players: { online: p.now || 0, max: p.max || 0, list: list },
+            motd: { html: html, clean: clean }
+        };
+    }
+
+    var SOURCES = [
+        {
+            url: 'https://motd.minebbs.com/api/status?ip=' + encodeURIComponent(host) + '&stype=je&srv=true',
+            parse: parseMinebbs
+        },
+        {
+            url: 'https://api.mcstatus.io/v2/status/java/' + encodeURIComponent(host),
+            parse: parseMcstatus
+        },
+        {
+            url: 'https://api.mcsrvstat.us/3/' + encodeURIComponent(host),
+            parse: parseMcsrvstat
+        },
+        {
+            url: 'https://mcapi.us/server/status?ip=' + encodeURIComponent(DIRECT.host) + '&port=' + DIRECT.port,
+            parse: parseMcapi
+        }
+    ];
+
+    function fetchJson(url) {
+        return new Promise(function (resolve, reject) {
+            var controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+            var timer = setTimeout(function () {
+                if (controller) controller.abort();
+                reject(new Error('timeout'));
+            }, REQUEST_TIMEOUT);
+
+            // 加时间戳，避免浏览器或 CDN 缓存旧的查询结果
+            var freshUrl = url + (url.indexOf('?') === -1 ? '?' : '&') + '_=' + Date.now();
+            fetch(freshUrl, {
+                cache: 'no-store',
+                signal: controller ? controller.signal : undefined
+            })
+                .then(function (res) {
+                    if (!res.ok) throw new Error('HTTP ' + res.status);
+                    return res.json();
+                })
+                .then(function (data) {
+                    clearTimeout(timer);
+                    resolve(data);
+                })
+                .catch(function (err) {
+                    clearTimeout(timer);
+                    reject(err);
+                });
+        });
+    }
+
+    // 返回值：对象 = 在线；null = 明确离线；undefined = 请求失败
+    function querySource(src) {
+        return fetchJson(src.url)
+            .then(function (data) {
+                return src.parse(data);
+            })
+            .catch(function () {
+                return undefined;
+            });
+    }
+
+    // 任意一个源返回在线就立刻采用，不必等最慢的源超时
+    function queryOnce() {
+        return new Promise(function (resolve) {
+            var pending = SOURCES.length;
+            var settled = false;
+            var offlineSeen = false;
+            SOURCES.forEach(function (src) {
+                querySource(src).then(function (r) {
+                    if (settled) return;
+                    if (r) {
+                        settled = true;
+                        resolve({ online: r, offline: offlineSeen });
+                        return;
+                    }
+                    if (r === null) offlineSeen = true;
+                    pending--;
+                    if (pending === 0) {
+                        settled = true;
+                        resolve({ online: null, offline: offlineSeen });
+                    }
+                });
+            });
+        });
+    }
+
+    // 所有源都说离线/失败时，等 2 秒再确认一次，避免接口抖动误报离线
+    function queryWithRetry() {
+        return queryOnce().then(function (first) {
+            if (first.online) return first;
+            return new Promise(function (resolve) {
+                setTimeout(resolve, OFFLINE_RETRY_DELAY);
+            }).then(queryOnce).then(function (second) {
+                if (second.online) return second;
+                return { online: null, offline: first.offline || second.offline };
+            });
+        });
+    }
+
     function renderOnline(data) {
         setPill('online', '在线');
 
@@ -130,6 +431,8 @@
         var srv = data.srv_record;
         if (srv && srv.host) {
             el.srv.textContent = 'SRV → ' + srv.host + ':' + srv.port;
+        } else if (address) {
+            el.srv.textContent = '地址 → ' + address;
         } else {
             el.srv.textContent = '直连 → ' + (data.host || host) + ':' + (data.port || 25565);
         }
@@ -174,53 +477,45 @@
     }
 
     function loadStatus() {
-        if (loading) return;
+        // 每次刷新都开启新一轮，旧请求的结果自动作废，点击刷新永远有响应
+        var seq = ++loadSeq;
         loading = true;
         if (el.refresh) el.refresh.classList.add('is-loading');
         // 已有缓存或上次结果时先保留展示，等新数据回来再覆盖，避免闪烁
         if (!hasRendered) renderLoading();
 
-        var controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-        var timer = setTimeout(function () {
-            if (controller) controller.abort();
-        }, 10000);
-
-        fetch(API_URL, {
-            cache: 'no-store',
-            signal: controller ? controller.signal : undefined
-        })
-            .then(function (res) {
-                if (!res.ok) throw new Error('HTTP ' + res.status);
-                return res.json();
-            })
-            .then(function (data) {
-                if (data && data.online) {
-                    renderOnline(data);
-                    writeCache(data);
-                } else {
-                    // 查到离线结果时覆盖缓存展示，但不覆盖已保存的上次在线数据
-                    renderOffline(true);
-                }
+        queryWithRetry().then(function (res) {
+            if (seq !== loadSeq) return;
+            if (res.online) {
+                renderOnline(res.online);
+                writeCache(res.online);
                 hasRendered = true;
                 lastLoaded = Date.now();
-            })
-            .catch(function () {
-                // 网络异常时：有缓存/上次结果就保留展示，没有才显示查询失败
-                if (!hasRendered) {
-                    renderOffline(false);
-                    hasRendered = true;
-                }
-            })
-            .then(function () {
-                clearTimeout(timer);
-                loading = false;
-                if (el.refresh) el.refresh.classList.remove('is-loading');
-            });
+            } else if (res.offline) {
+                // 多个源都确认离线后才覆盖展示，不覆盖已保存的上次在线缓存
+                renderOffline(true);
+                hasRendered = true;
+                lastLoaded = Date.now();
+            } else if (!hasRendered) {
+                renderOffline(false);
+                hasRendered = true;
+            }
+        }).catch(function () {
+            if (seq !== loadSeq) return;
+            if (!hasRendered) {
+                renderOffline(false);
+                hasRendered = true;
+            }
+        }).then(function () {
+            if (seq !== loadSeq) return;
+            loading = false;
+            if (el.refresh) el.refresh.classList.remove('is-loading');
+        });
     }
 
     if (el.refresh) {
         el.refresh.addEventListener('click', function () {
-            if (!loading) loadStatus();
+            loadStatus();
         });
     }
 
